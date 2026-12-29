@@ -27,8 +27,8 @@
     if (self = [super init]) {
         self->_url = url;
         NSURLSessionConfiguration* configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-        configuration.timeoutIntervalForRequest = 60;
-        configuration.timeoutIntervalForResource = 180;
+        configuration.timeoutIntervalForRequest = 90;
+        configuration.timeoutIntervalForResource = 300;
         self->_session = [NSURLSession sessionWithConfiguration:configuration];
 
         NSError* _error = [self _getMetadata];
@@ -74,7 +74,7 @@
     [task resume];
 
     if (dispatch_semaphore_wait(semaphore,
-            dispatch_time(DISPATCH_TIME_NOW, 185 * NSEC_PER_SEC)) != 0) {
+            dispatch_time(DISPATCH_TIME_NOW, 305 * NSEC_PER_SEC)) != 0) {
         [task cancel];
         taskError = [NSError errorWithDomain:NSURLErrorDomain
                                          code:NSURLErrorTimedOut
@@ -112,9 +112,56 @@
         return nil;
     }
 
+    // Some CDN edges/proxies return 206 with a short body. Treat that as a
+    // failed range read instead of letting callers read past the buffer.
+    if (data.length != range.length) {
+        log(@"Short range response: expected %lu bytes, got %lu",
+            (unsigned long)range.length, (unsigned long)data.length);
+        if (error) {
+            *error = err(@"Short range response! Expected %lu bytes, got %lu",
+                         (unsigned long)range.length, (unsigned long)data.length);
+        }
+        return nil;
+    }
+
     log(@"Response headers: %@", response.allHeaderFields);
 
     return data;
+}
+
+// HEAD is not universally supported (or proxies strip Content-Length), so
+// probe with a one-byte GET Range request to learn the total size and verify
+// the edge really serves HTTP 206 Partial Content.
+- (NSError*)_probeRangeSupportAndSize {
+    NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:self->_url];
+    [request setValue:@"bytes=0-0" forHTTPHeaderField:@"Range"];
+
+    NSHTTPURLResponse* response = nil;
+    NSError* error = nil;
+    [self _makeSynchronousRequest:request returningResponse:&response error:&error];
+    if (error) {
+        log(@"Range probe error: %@", error);
+        return err_with_underlying(error, @"Range probe failed!");
+    }
+    if (response.statusCode != 206) {
+        log(@"Range probe did not return a 206 status code! Got %ld", (long)response.statusCode);
+        return err(@"Server does not support range requests! Probe returned %ld", (long)response.statusCode);
+    }
+
+    NSString* contentRange = [response valueForHTTPHeaderField:@"Content-Range"];
+    NSString* total = nil;
+    NSRange slash = [contentRange rangeOfString:@"/"];
+    if (slash.location != NSNotFound) {
+        total = [contentRange substringFromIndex:NSMaxRange(slash)];
+    }
+    long long size = total.length ? strtoll(total.UTF8String, NULL, 10) : 0;
+    if (size <= 0) {
+        log(@"Range probe Content-Range is missing or has no total size: %@", contentRange ?: @"(none)");
+        return err(@"Range probe returned no total size!");
+    }
+    self->_size = (NSUInteger)size;
+    log(@"Range probe OK: total size %llu bytes", size);
+    return nil;
 }
 
 - (NSError*)_getMetadata {
@@ -124,35 +171,34 @@
     NSHTTPURLResponse* response = nil;
     NSError* error = nil;
     [self _makeSynchronousRequest:request returningResponse:&response error:&error];
+
+    NSString* headProblem = nil;
     if (error) {
-        log(@"Error: %@", error);
-        return err_with_underlying(error, @"Failed to fetch file metadata!");
+        log(@"HEAD error: %@", error);
+        headProblem = error.localizedDescription;
+    } else if (response.statusCode != 200) {
+        log(@"HEAD did not return a 200 status code! Got %ld", (long)response.statusCode);
+        headProblem = [NSString stringWithFormat:@"HEAD status %ld", (long)response.statusCode];
+    } else {
+        // Accept-Ranges is optional and some CDN edges or proxies omit it on
+        // HEAD while still serving valid 206 responses. Reject only an explicit
+        // unsupported declaration; _getBytesInRange verifies every response is
+        // 206 Partial Content.
+        NSString* range = [response valueForHTTPHeaderField:@"Accept-Ranges"];
+        if (range.length && ![range.lowercaseString isEqualToString:@"bytes"]) {
+            log(@"HEAD advertised Accept-Ranges: %@; probing with GET Range", range);
+            headProblem = [NSString stringWithFormat:@"Accept-Ranges: %@", range];
+        } else if (response.expectedContentLength <= 0) {
+            log(@"HEAD size is unknown or zero; probing with GET Range");
+            headProblem = @"unknown size";
+        } else {
+            self->_size = response.expectedContentLength;
+            return nil;
+        }
     }
 
-    if (response.statusCode != 200) {
-        log(@"Server did not return a 200 status code!");
-        return err(@"Server did not return a 200 status code!");
-    }
-
-    // Check for range support
-    NSString* range = [response valueForHTTPHeaderField:@"Accept-Ranges"];
-    if (![range isEqualToString:@"bytes"]) {
-        log(@"Server does not support range requests!");
-        return err(@"Server does not support range requests!");
-    }
-
-    self->_size = response.expectedContentLength;
-    if (self->_size == NSURLResponseUnknownLength) {
-        log(@"Size is unknown!");
-        return err(@"Size is unknown!");
-    }
-
-    if (self->_size == 0) {
-        log(@"Size is zero!");
-        return err(@"Size is zero!");
-    }
-
-    return nil;
+    log(@"HEAD metadata incomplete (%@); trying GET Range: bytes=0-0", headProblem ?: @"unknown");
+    return [self _probeRangeSupportAndSize];
 }
 
 // TODO: Account for comments (use sliding window to find the end of central directory signature)

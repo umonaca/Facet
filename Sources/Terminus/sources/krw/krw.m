@@ -2,6 +2,7 @@
 
 #import "kaslr_slide.h"
 #import "grabkernel.h"
+#import "utils.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <errno.h>
@@ -331,6 +332,9 @@ static BOOL KRWSocketWrite(KRWContext *context, uint64_t address,
 @property(nonatomic, readwrite) uint64_t scratchAddress;
 @property(nonatomic, readwrite, getter=isReady) BOOL ready;
 @property(nonatomic, readwrite, copy) NSString *lastError;
+- (BOOL)performKernelcacheDownloadToURL:(NSURL *)url
+                                machine:(NSString *)machine
+                                  build:(NSString *)build;
 @end
 
 static void KSLideLogToContext(void *opaque, const char *message) {
@@ -451,30 +455,105 @@ static void KSLideLogToContext(void *opaque, const char *message) {
 - (BOOL)downloadKernelcacheToURL:(NSURL *)url
                          machine:(NSString *)machine
                            build:(NSString *)build {
-    NSString *board = SysctlString("hw.target");
+    // Route libgrabkernel2/partial diagnostics into the kernel console log
+    // while this download runs; clear the global hook when it returns.
+    GrabSetLogBlock(^(NSString *line) {
+        [self emit:line];
+    });
+    BOOL downloaded =
+        [self performKernelcacheDownloadToURL:url machine:machine build:build];
+    GrabSetLogBlock(nil);
+    return downloaded;
+}
+
+- (BOOL)performKernelcacheDownloadToURL:(NSURL *)url
+                                machine:(NSString *)machine
+                                  build:(NSString *)build {
+    NSString *board = SysctlString("hw.target") ?: @"";
     if (!board.length) {
-        [self emit:@"KASLR kernelcache download unavailable: hw.target is hidden"];
-        return NO;
+        board = grab_kernelcache_board_for_machine(machine) ?: @"";
+        if (board.length) {
+            [self emit:[NSString stringWithFormat:
+                @"KASLR hw.target hidden; derived board=%@ from firmware metadata",
+                board]];
+        } else {
+            [self emit:@"KASLR hw.target hidden and no board found in firmware metadata"];
+        }
     }
     NSString *os = [machine.lowercaseString hasPrefix:@"ipad"] ?
         @"iPadOS" : @"iOS";
     [self emit:[NSString stringWithFormat:
         @"KASLR downloading exact %@/%@ kernelcache (board=%@)",
-        machine, build, board]];
-    [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
-    BOOL downloaded = grab_kernelcache_for(os, build, machine, board, url.path);
-    NSNumber *size = nil;
-    [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
-    if (!downloaded || size.unsignedLongLongValue < (1ULL << 20)) {
-        [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+        machine, build, board.length ? board : @"(unknown)"]];
+
+    NSArray<NSDictionary<NSString *, id> *> *candidates =
+        grab_kernelcache_firmware_candidates(os, build, machine, nil);
+    if (!candidates.count) {
+        [self emit:@"KASLR no firmware candidates found"];
         [self emit:@"KASLR kernelcache download failed"];
         return NO;
     }
-    [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
     [self emit:[NSString stringWithFormat:
-        @"KASLR kernelcache downloaded (%llu bytes)",
-        size.unsignedLongLongValue]];
-    return YES;
+        @"KASLR %lu firmware candidate(s)",
+        (unsigned long)candidates.count]];
+
+    NSString *resolvedBoard = board;
+    for (NSUInteger index = 0; index < candidates.count; ++index) {
+        NSDictionary<NSString *, id> *candidate = candidates[index];
+        NSString *firmwareURL = candidate[@"url"];
+        BOOL isOTA = [candidate[@"isOTA"] boolValue];
+        NSString *source = candidate[@"source"] ?: @"unknown";
+        [self emit:[NSString stringWithFormat:
+            @"KASLR candidate %lu/%lu (%@, OTA=%@): %@",
+            (unsigned long)(index + 1), (unsigned long)candidates.count,
+            source, isOTA ? @"yes" : @"no", firmwareURL]];
+
+        NSString *manifestError = nil;
+        NSDictionary<NSString *, id> *manifest =
+            grab_kernelcache_inspect_ipsw(firmwareURL, isOTA, machine, build,
+                                          resolvedBoard.length ? resolvedBoard : nil,
+                                          &manifestError);
+        if (!manifest) {
+            [self emit:[NSString stringWithFormat:
+                @"KASLR candidate rejected: %@",
+                manifestError ?: @"unknown manifest failure"]];
+            continue;
+        }
+        NSString *candidateBoard = manifest[@"board"];
+        if (![candidateBoard isKindOfClass:NSString.class] ||
+            !candidateBoard.length) {
+            [self emit:@"KASLR candidate rejected: manifest did not resolve a board"];
+            continue;
+        }
+        resolvedBoard = candidateBoard;
+        [self emit:[NSString stringWithFormat:
+            @"KASLR manifest OK: build=%@ version=%@ board=%@",
+            manifest[@"manifestBuild"] ?: @"?",
+            manifest[@"productVersion"] ?: @"?",
+            resolvedBoard]];
+
+        [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+        BOOL downloaded = isOTA ?
+            download_kernelcache_for(resolvedBoard, firmwareURL, true, url.path) :
+            grab_kernelcache_from_url(resolvedBoard, firmwareURL, url.path);
+        NSNumber *size = nil;
+        [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+        unsigned long long bytes = size.unsignedLongLongValue;
+        if (downloaded && bytes >= (1ULL << 20)) {
+            [url setResourceValue:@YES
+                           forKey:NSURLIsExcludedFromBackupKey error:nil];
+            [self emit:[NSString stringWithFormat:
+                @"KASLR kernelcache downloaded (%llu bytes)", bytes]];
+            return YES;
+        }
+        [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+        [self emit:[NSString stringWithFormat:
+            @"KASLR candidate download failed (downloaded=%@ bytes=%llu)",
+            downloaded ? @"yes" : @"no", bytes]];
+    }
+
+    [self emit:@"KASLR kernelcache download failed"];
+    return NO;
 }
 
 - (void)storeSlide:(uint64_t)slide
