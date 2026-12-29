@@ -1,0 +1,82 @@
+name: CI SDK 27 (Linux ARM64, Xcode 27.3)
+
+on:
+  push:
+    branches:
+      - ci/sdk27-linux-arm64
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-sdk27-linux-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and test SDK 27 on Linux ARM64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Run xcodebuild on ARM64 Linux (iDroid / Xcode 27.3)
+        id: xcode
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
+        with:
+          prepare-swiftpm: "true"
+          timeout: "1800"
+          command: |
+            set -euo pipefail
+            export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+            export PATH="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin:$PATH"
+
+            echo "=== guest uname ==="
+            uname -a
+            echo "=== Xcode version ==="
+            xcodebuild -version
+
+            echo "=== build Facet (Release, arm64e, iPhoneOS SDK 27) ==="
+            xcodebuild \
+              -project Facet.xcodeproj \
+              -scheme Facet \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              ARCHS=arm64e \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_IDENTITY="" \
+              -derivedDataPath /work/workspace/build/ci-dd \
+              -clonedSourcePackagesDirPath /work/SourcePackages \
+              -disableAutomaticPackageResolution \
+              -skipPackageUpdates \
+              -skipMacroValidation \
+              -skipPackagePluginValidation \
+              build
+
+            echo "=== built product ==="
+            ls -l build/ci-dd/Build/Products/Release-iphoneos/Facet.app/Facet
+
+            echo "=== isolated regression checks ==="
+            bash scripts/test-status-bar.sh
+            bash scripts/test-organizer-prompt.sh
+            bash scripts/test-keypad-artwork.sh
+            bash scripts/test-lock-screen.sh
+
+      - name: Clean up iDroid workspace mount
+        if: always() && steps.xcode.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+        run: bash "$CLEANUP"
+
+      - name: Upload unsigned Facet.app
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Facet-sdk27-linux-arm64-app
+          path: build/ci-dd/Build/Products/Release-iphoneos/Facet.app
+          if-no-files-found: error
+          retention-days: 7
