@@ -129,10 +129,10 @@
     return data;
 }
 
-// HEAD is not universally supported (or proxies strip Content-Length), so
-// probe with a one-byte GET Range request to learn the total size and verify
-// the edge really serves HTTP 206 Partial Content.
-- (NSError*)_probeRangeSupportAndSize {
+// partial requires range support anyway, and HEAD is not universally supported
+// (or proxies strip Content-Length/Accept-Ranges). Probe with a one-byte GET
+// Range request to learn the total size and verify the edge serves 206.
+- (NSError*)_getMetadata {
     NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:self->_url];
     [request setValue:@"bytes=0-0" forHTTPHeaderField:@"Range"];
 
@@ -162,43 +162,6 @@
     self->_size = (NSUInteger)size;
     log(@"Range probe OK: total size %llu bytes", size);
     return nil;
-}
-
-- (NSError*)_getMetadata {
-    NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:self->_url];
-    request.HTTPMethod = @"HEAD";
-
-    NSHTTPURLResponse* response = nil;
-    NSError* error = nil;
-    [self _makeSynchronousRequest:request returningResponse:&response error:&error];
-
-    NSString* headProblem = nil;
-    if (error) {
-        log(@"HEAD error: %@", error);
-        headProblem = error.localizedDescription;
-    } else if (response.statusCode != 200) {
-        log(@"HEAD did not return a 200 status code! Got %ld", (long)response.statusCode);
-        headProblem = [NSString stringWithFormat:@"HEAD status %ld", (long)response.statusCode];
-    } else {
-        // Accept-Ranges is optional and some CDN edges or proxies omit it on
-        // HEAD while still serving valid 206 responses. Reject only an explicit
-        // unsupported declaration; _getBytesInRange verifies every response is
-        // 206 Partial Content.
-        NSString* range = [response valueForHTTPHeaderField:@"Accept-Ranges"];
-        if (range.length && ![range.lowercaseString isEqualToString:@"bytes"]) {
-            log(@"HEAD advertised Accept-Ranges: %@; probing with GET Range", range);
-            headProblem = [NSString stringWithFormat:@"Accept-Ranges: %@", range];
-        } else if (response.expectedContentLength <= 0) {
-            log(@"HEAD size is unknown or zero; probing with GET Range");
-            headProblem = @"unknown size";
-        } else {
-            self->_size = response.expectedContentLength;
-            return nil;
-        }
-    }
-
-    log(@"HEAD metadata incomplete (%@); trying GET Range: bytes=0-0", headProblem ?: @"unknown");
-    return [self _probeRangeSupportAndSize];
 }
 
 // TODO: Account for comments (use sliding window to find the end of central directory signature)

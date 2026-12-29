@@ -50,6 +50,53 @@ static bool fetchAndWrite(Partial *zip, NSString *name, NSString *zipPath, NSStr
     return true;
 }
 
+static NSDictionary *GrabReadManifest(Partial *zip, bool isOTA, NSString **errorMessage) {
+    NSString *prefix = isOTA ? @"AssetData/boot/" : @"";
+    NSString *manifestPath =
+        [prefix stringByAppendingPathComponent:@"BuildManifest.plist"];
+    NSError *error = nil;
+    NSData *data = [zip getFileForPath:manifestPath error:&error];
+    if (!data) {
+        if (errorMessage) {
+            *errorMessage = [NSString stringWithFormat:@"BuildManifest.plist failed: %@",
+                             error.localizedDescription ?: @"unknown"];
+        }
+        return nil;
+    }
+
+    id plist = [NSPropertyListSerialization propertyListWithData:data
+                                                         options:0
+                                                          format:NULL
+                                                           error:&error];
+    if (![plist isKindOfClass:NSDictionary.class]) {
+        if (errorMessage) {
+            *errorMessage = [NSString stringWithFormat:@"BuildManifest.plist parse failed: %@",
+                             error.localizedDescription ?: @"unknown"];
+        }
+        return nil;
+    }
+    return plist;
+}
+
+static NSArray<NSDictionary *> *GrabCustomerIdentities(NSDictionary *manifest) {
+    NSMutableArray<NSDictionary *> *identities = [NSMutableArray array];
+    NSArray *raw = [manifest[@"BuildIdentities"] isKindOfClass:NSArray.class]
+        ? manifest[@"BuildIdentities"] : @[];
+    for (id item in raw) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *identity = item;
+        NSDictionary *info = identity[@"Info"];
+        if (![info isKindOfClass:NSDictionary.class]) continue;
+        NSString *variant =
+            [info[@"Variant"] isKindOfClass:NSString.class] ? info[@"Variant"] : @"";
+        if ([variant hasPrefix:@"Research"]) continue;
+        NSString *deviceClass =
+            [info[@"DeviceClass"] isKindOfClass:NSString.class] ? info[@"DeviceClass"] : @"";
+        if (deviceClass.length) [identities addObject:identity];
+    }
+    return identities;
+}
+
 static bool downloadImages(NSString *boardconfig, NSString *zipURL, bool isOTA, NSString *kernelOutPath, NSString *extrasOutDir) {
     NSError *error = nil;
     NSString *pathPrefix = isOTA ? @"AssetData/boot" : @"";
@@ -85,24 +132,16 @@ static bool downloadImages(NSString *boardconfig, NSString *zipURL, bool isOTA, 
 
     LOG("Downloading BuildManifest.plist...\n");
 
-    NSData *buildManifestData = [zip getFileForPath:[pathPrefix stringByAppendingPathComponent:@"BuildManifest.plist"] error:&error];
-    if (!buildManifestData) {
-        ERRLOG("Failed to download BuildManifest.plist! %s\n", error.localizedDescription.UTF8String);
-        return false;
-    }
-
-    NSDictionary *buildManifest = [NSPropertyListSerialization propertyListWithData:buildManifestData options:0 format:NULL error:&error];
+    NSString *manifestError = nil;
+    NSDictionary *buildManifest = GrabReadManifest(zip, isOTA, &manifestError);
     if (!buildManifest) {
-        ERRLOG("Failed to parse BuildManifest.plist! %s\n", error.localizedDescription.UTF8String);
+        ERRLOG("Failed to load BuildManifest.plist! %s\n", manifestError.UTF8String);
         return false;
     }
 
     NSString *kernelCachePath = nil, *securePageTableMonitorPath = nil, *trustedExecutionMonitorPath = nil;
 
-    for (NSDictionary<NSString *, id> *identity in buildManifest[@"BuildIdentities"]) {
-        if ([identity[@"Info"][@"Variant"] hasPrefix:@"Research"]) {
-            continue;
-        }
+    for (NSDictionary<NSString *, id> *identity in GrabCustomerIdentities(buildManifest)) {
         if ([identity[@"Info"][@"DeviceClass"] isEqualToString:boardconfig.lowercaseString]) {
             NSDictionary *manifest = identity[@"Manifest"];
             kernelCachePath = [pathPrefix stringByAppendingPathComponent:manifest[@"KernelCache"][@"Info"][@"Path"]];
@@ -144,18 +183,6 @@ static bool downloadImages(NSString *boardconfig, NSString *zipURL, bool isOTA, 
 
 bool download_kernelcache_for(NSString *boardconfig, NSString *zipURL, bool isOTA, NSString *outPath) {
     return downloadImages(boardconfig, zipURL, isOTA, outPath, nil);
-}
-
-bool grab_kernelcache_from_url(NSString *boardConfig, NSString *firmwareURL, NSString *outPath) {
-    if (!firmwareURL.length) {
-        ERRLOG("Missing firmware URL!\n");
-        return false;
-    }
-    if (!outPath.length) {
-        ERRLOG("Missing output path!\n");
-        return false;
-    }
-    return download_kernelcache_for(boardConfig, firmwareURL, false, outPath);
 }
 
 bool download_images_for(NSString *boardconfig, NSString *zipURL, bool isOTA, NSString *outDir) {
@@ -244,63 +271,6 @@ bool grab_images(NSString *outDir) {
     return download_images(firmwareURL, isOTA, outDir);
 }
 
-static NSData *GrabDataFromURL(NSString *urlString, NSString **errorMessage) {
-    NSURL *url = [NSURL URLWithString:urlString];
-    if (!url) {
-        if (errorMessage) *errorMessage = @"invalid URL";
-        return nil;
-    }
-    NSURLSessionConfiguration *config =
-        [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    config.timeoutIntervalForRequest = 30;
-    config.timeoutIntervalForResource = 90;
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
-
-    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
-    __block NSData *data = nil;
-    __block NSString *failure = nil;
-    NSURLSessionDataTask *task =
-        [session dataTaskWithURL:url
-               completionHandler:^(NSData *taskData, NSURLResponse *response,
-                                   NSError *error) {
-                   if (error) {
-                       failure = error.localizedDescription;
-                   } else if ([response isKindOfClass:NSHTTPURLResponse.class]) {
-                       NSInteger status = ((NSHTTPURLResponse *)response).statusCode;
-                       if (status < 200 || status >= 300) {
-                           failure = [NSString stringWithFormat:@"HTTP %ld", (long)status];
-                       } else {
-                           data = taskData;
-                       }
-                   } else {
-                       data = taskData;
-                   }
-                   dispatch_semaphore_signal(semaphore);
-               }];
-    [task resume];
-    if (dispatch_semaphore_wait(semaphore,
-            dispatch_time(DISPATCH_TIME_NOW, 95 * NSEC_PER_SEC)) != 0) {
-        [task cancel];
-        failure = @"timed out";
-        data = nil;
-    }
-    [session finishTasksAndInvalidate];
-    if (!data && errorMessage) *errorMessage = failure ?: @"empty response";
-    return data;
-}
-
-static id GrabJSONFromURL(NSString *urlString, NSString **errorMessage) {
-    NSData *data = GrabDataFromURL(urlString, errorMessage);
-    if (!data) return nil;
-    NSError *error = nil;
-    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
-    if (!json) {
-        if (errorMessage) *errorMessage = error.localizedDescription ?: @"invalid JSON";
-        return nil;
-    }
-    return json;
-}
-
 static void GrabAddCandidate(NSMutableArray<NSDictionary *> *candidates,
                              NSMutableSet<NSString *> *seen,
                              NSString *urlString,
@@ -326,81 +296,6 @@ static void GrabAddCandidate(NSMutableArray<NSDictionary *> *candidates,
     }
 }
 
-/// Generic AppleDB lookup. No device list: the running machine/build selects
-/// the source entries. All active links are kept (https + http + mirrors).
-static void GrabAddAppleDBCandidates(NSMutableArray<NSDictionary *> *candidates,
-                                     NSMutableSet<NSString *> *seen,
-                                     NSString *osStr,
-                                     NSString *build,
-                                     NSString *machine) {
-    NSString *apiURL = [NSString stringWithFormat:
-        @"https://api.appledb.dev/ios/%@;%@.json", osStr, build];
-    NSString *error = nil;
-    id json = GrabJSONFromURL(apiURL, &error);
-    if (![json isKindOfClass:NSDictionary.class]) {
-        LOG("appledb direct JSON unavailable: %@\n", error ?: @"invalid JSON");
-        return;
-    }
-    NSArray *sources = ((NSDictionary *)json)[@"sources"];
-    if (![sources isKindOfClass:NSArray.class]) {
-        LOG("appledb direct JSON has no sources array\n");
-        return;
-    }
-
-    NSArray<NSString *> *authHosts = @[
-        @"adcdownload.apple.com",
-        @"download.developer.apple.com",
-        @"developer.apple.com",
-    ];
-    NSMutableArray<NSDictionary *> *ipsw = [NSMutableArray array];
-    NSMutableArray<NSDictionary *> *ota = [NSMutableArray array];
-    NSUInteger matchingSources = 0;
-    for (id item in sources) {
-        if (![item isKindOfClass:NSDictionary.class]) continue;
-        NSDictionary *source = item;
-        NSString *type = source[@"type"];
-        BOOL isOTA = [type isEqualToString:@"ota"];
-        if (!isOTA && ![type isEqualToString:@"ipsw"]) continue;
-        if (isOTA && source[@"prerequisiteBuild"] != nil) continue;
-        NSArray *deviceMap = source[@"deviceMap"];
-        if (![deviceMap isKindOfClass:NSArray.class] ||
-            ![deviceMap containsObject:machine]) {
-            continue;
-        }
-        NSArray *links = source[@"links"];
-        if (![links isKindOfClass:NSArray.class]) continue;
-        matchingSources++;
-        for (id linkItem in links) {
-            if (![linkItem isKindOfClass:NSDictionary.class]) continue;
-            NSDictionary *link = linkItem;
-            if (![link[@"active"] boolValue]) continue;
-            id urlValue = link[@"url"];
-            if (![urlValue isKindOfClass:NSString.class] ||
-                ![(NSString *)urlValue length]) continue;
-            NSString *urlString = urlValue;
-            NSURL *parsed = [NSURL URLWithString:urlString];
-            if (parsed.host && [authHosts containsObject:parsed.host]) continue;
-            NSMutableArray<NSDictionary *> *bucket = isOTA ? ota : ipsw;
-            [bucket addObject:@{
-                @"url": urlString,
-                @"isOTA": @(isOTA),
-                @"source": [NSString stringWithFormat:@"appledb:%@", type ?: @"?"],
-            }];
-        }
-    }
-    LOG("appledb: %lu matching source(s), %lu ipsw link(s), %lu ota link(s)\n",
-        (unsigned long)matchingSources, (unsigned long)ipsw.count,
-        (unsigned long)ota.count);
-
-    // Restore IPSW links are the normal path; OTA links are only a fallback
-    // when this build has no restore source for this device.
-    NSArray<NSDictionary *> *ordered = ipsw.count ? ipsw : ota;
-    for (NSDictionary *candidate in ordered) {
-        GrabAddCandidate(candidates, seen, candidate[@"url"],
-                         [candidate[@"isOTA"] boolValue], candidate[@"source"]);
-    }
-}
-
 /// Second generic metadata source, used when appledb.dev is unreachable.
 static void GrabAddIPSWMeCandidates(NSMutableArray<NSDictionary *> *candidates,
                                     NSMutableSet<NSString *> *seen,
@@ -409,7 +304,7 @@ static void GrabAddIPSWMeCandidates(NSMutableArray<NSDictionary *> *candidates,
     NSString *apiURL = [NSString stringWithFormat:
         @"https://api.ipsw.me/v4/device/%@?type=ipsw", machine];
     NSString *error = nil;
-    id json = GrabJSONFromURL(apiURL, &error);
+    id json = GrabHTTPGetJSON(apiURL, &error);
     if (![json isKindOfClass:NSDictionary.class]) {
         LOG("ipsw.me metadata unavailable: %@\n", error ?: @"invalid JSON");
         return;
@@ -439,32 +334,32 @@ static void GrabAddIPSWMeCandidates(NSMutableArray<NSDictionary *> *candidates,
     }
 }
 
-/// Single-device AppleDB record: board list -> first board.
-static NSString *GrabBoardFromAppleDB(NSString *machine) {
+/// Single-device metadata fallback for manifests with multiple DeviceClasses.
+static NSString *GrabBoardForMachine(NSString *machine) {
+    if (!machine.length) return nil;
     NSString *apiURL = [NSString stringWithFormat:
         @"https://api.appledb.dev/device/%@.json", machine];
     NSString *error = nil;
-    id json = GrabJSONFromURL(apiURL, &error);
-    if (![json isKindOfClass:NSDictionary.class]) {
+    id json = GrabHTTPGetJSON(apiURL, &error);
+    if ([json isKindOfClass:NSDictionary.class]) {
+        id board = ((NSDictionary *)json)[@"board"];
+        NSString *value = nil;
+        if ([board isKindOfClass:NSArray.class] && [(NSArray *)board count]) {
+            value = [(NSArray *)board firstObject];
+        } else if ([board isKindOfClass:NSString.class]) {
+            value = board;
+        }
+        if ([value isKindOfClass:NSString.class] && value.length) {
+            return value.uppercaseString;
+        }
+    } else {
         LOG("appledb device lookup failed: %@\n", error ?: @"invalid JSON");
-        return nil;
     }
-    id board = ((NSDictionary *)json)[@"board"];
-    NSString *value = nil;
-    if ([board isKindOfClass:NSArray.class] && [(NSArray *)board count]) {
-        value = [(NSArray *)board firstObject];
-    } else if ([board isKindOfClass:NSString.class]) {
-        value = board;
-    }
-    if (![value isKindOfClass:NSString.class] || !value.length) return nil;
-    return value.uppercaseString;
-}
 
-static NSString *GrabBoardFromIPSWMe(NSString *machine) {
-    NSString *apiURL = [NSString stringWithFormat:
+    apiURL = [NSString stringWithFormat:
         @"https://api.ipsw.me/v4/device/%@?type=ipsw", machine];
-    NSString *error = nil;
-    id json = GrabJSONFromURL(apiURL, &error);
+    error = nil;
+    json = GrabHTTPGetJSON(apiURL, &error);
     if (![json isKindOfClass:NSDictionary.class]) {
         LOG("ipsw.me device lookup failed: %@\n", error ?: @"invalid JSON");
         return nil;
@@ -499,31 +394,8 @@ static NSDictionary *GrabResolveManifest(NSString *urlString,
         return nil;
     }
 
-    NSString *prefix = isOTA ? @"AssetData/boot/" : @"";
-    NSString *manifestPath =
-        [prefix stringByAppendingPathComponent:@"BuildManifest.plist"];
-    NSData *manifestData = [zip getFileForPath:manifestPath error:&error];
-    if (!manifestData) {
-        if (errorMessage) {
-            *errorMessage = [NSString stringWithFormat:@"BuildManifest.plist failed: %@",
-                             error.localizedDescription ?: @"unknown"];
-        }
-        return nil;
-    }
-
-    NSError *plistError = nil;
-    id plistObject = [NSPropertyListSerialization propertyListWithData:manifestData
-                                                              options:0
-                                                               format:NULL
-                                                                error:&plistError];
-    if (![plistObject isKindOfClass:NSDictionary.class]) {
-        if (errorMessage) {
-            *errorMessage = [NSString stringWithFormat:@"BuildManifest.plist parse failed: %@",
-                             plistError.localizedDescription ?: @"unknown"];
-        }
-        return nil;
-    }
-    NSDictionary *plist = plistObject;
+    NSDictionary *plist = GrabReadManifest(zip, isOTA, errorMessage);
+    if (!plist) return nil;
 
     NSString *manifestBuild =
         [plist[@"ProductBuildVersion"] isKindOfClass:NSString.class]
@@ -549,19 +421,8 @@ static NSDictionary *GrabResolveManifest(NSString *urlString,
     }
 
     NSMutableSet<NSString *> *classes = [NSMutableSet set];
-    NSArray *identities =
-        [plist[@"BuildIdentities"] isKindOfClass:NSArray.class]
-            ? plist[@"BuildIdentities"] : @[];
-    for (id item in identities) {
-        if (![item isKindOfClass:NSDictionary.class]) continue;
-        NSDictionary *identity = item;
-        NSDictionary *info = identity[@"Info"];
-        if (![info isKindOfClass:NSDictionary.class]) continue;
-        NSString *variant =
-            [info[@"Variant"] isKindOfClass:NSString.class] ? info[@"Variant"] : @"";
-        if ([variant hasPrefix:@"Research"]) continue;
-        NSString *deviceClass =
-            [info[@"DeviceClass"] isKindOfClass:NSString.class] ? info[@"DeviceClass"] : @"";
+    for (NSDictionary *identity in GrabCustomerIdentities(plist)) {
+        NSString *deviceClass = identity[@"Info"][@"DeviceClass"];
         if (deviceClass.length) [classes addObject:deviceClass.lowercaseString];
     }
     if (classes.count == 0) {
@@ -570,6 +431,7 @@ static NSDictionary *GrabResolveManifest(NSString *urlString,
     }
 
     NSString *chosen = nil;
+    NSString *metadataBoard = nil;
     if (knownBoard.length &&
         [classes containsObject:knownBoard.lowercaseString]) {
         chosen = knownBoard.uppercaseString;
@@ -579,12 +441,20 @@ static NSDictionary *GrabResolveManifest(NSString *urlString,
             LOG("manifest DeviceClass %@ overrides board %@\n",
                 chosen, knownBoard);
         }
-    } else {
+    } else if (!knownBoard.length) {
+        metadataBoard = GrabBoardForMachine(machine);
+        if (metadataBoard.length &&
+            [classes containsObject:metadataBoard.lowercaseString]) {
+            chosen = metadataBoard.uppercaseString;
+        }
+    }
+    if (!chosen) {
         if (errorMessage) {
+            NSString *board = knownBoard.length ? knownBoard :
+                (metadataBoard.length ? metadataBoard : @"(unknown)");
             *errorMessage = [NSString stringWithFormat:
                 @"ambiguous DeviceClass %@ for board %@",
-                [[classes allObjects] componentsJoinedByString:@","],
-                knownBoard.length ? knownBoard : @"(unknown)"];
+                [[classes allObjects] componentsJoinedByString:@","], board];
         }
         return nil;
     }
@@ -598,43 +468,19 @@ static NSDictionary *GrabResolveManifest(NSString *urlString,
     };
 }
 
-NSString * _Nullable grab_kernelcache_board_for_machine(NSString *machine) {
-    if (!machine.length) return nil;
-    NSString *board = GrabBoardFromAppleDB(machine);
-    if (!board.length) board = GrabBoardFromIPSWMe(machine);
-    return board.length ? board : nil;
-}
-
 NSArray<NSDictionary<NSString *, id> *> *grab_kernelcache_firmware_candidates(
-    NSString *osStr, NSString *build, NSString *machine,
-    NSString * _Nullable manualIPSWURL) {
+    NSString *osStr, NSString *build, NSString *machine) {
     NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
 
-    // 1. Terminus/libgrabkernel2's own lookup (appledb direct + all-versions).
-    bool standardIsOTA = false;
-    NSString *standardURL = getFirmwareURLFor(osStr, build, machine, &standardIsOTA);
-    if (standardURL.length) {
-        LOG("Terminus getFirmwareURLFor -> %@ (OTA=%@)\n",
-            standardURL, standardIsOTA ? @"yes" : @"no");
-        GrabAddCandidate(candidates, seen, standardURL, standardIsOTA,
-                         @"Terminus getFirmwareURLFor");
-    } else {
-        LOG("Terminus getFirmwareURLFor returned no URL\n");
+    // 1. Terminus/libgrabkernel2's AppleDB lookup (direct + all versions).
+    for (NSDictionary<NSString *, id> *link in getFirmwareLinksFor(osStr, build, machine)) {
+        GrabAddCandidate(candidates, seen, link[@"url"],
+                         [link[@"isOTA"] boolValue], @"appledb");
     }
 
-    // 2. Every active AppleDB link for this device/build (https + http mirrors).
-    GrabAddAppleDBCandidates(candidates, seen, osStr, build, machine);
-
-    // 3. Generic second metadata source.
+    // 2. Generic second metadata source.
     GrabAddIPSWMeCandidates(candidates, seen, machine, build);
-
-    // 4. Optional manual IPSW URL as the last resort.
-    NSString *manual = [manualIPSWURL stringByTrimmingCharactersInSet:
-        NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (manual.length) {
-        GrabAddCandidate(candidates, seen, manual, NO, @"manual");
-    }
     return candidates;
 }
 

@@ -10,6 +10,10 @@
 void GrabLogLine(NSString *line);
 void GrabSetLogBlock(void (^ _Nullable block)(NSString *line));
 
+// Shared synchronous GET helpers for firmware metadata lookups.
+NSData *GrabHTTPGetData(NSString *urlString, NSString **errorMessage);
+id GrabHTTPGetJSON(NSString *urlString, NSString **errorMessage);
+
 #define LIBGRABKERNEL2_USE_LOG_PREFIX 1
 
 #if LIBGRABKERNEL2_USE_LOG_PREFIX

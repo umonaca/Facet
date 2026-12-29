@@ -471,14 +471,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                                   build:(NSString *)build {
     NSString *board = SysctlString("hw.target") ?: @"";
     if (!board.length) {
-        board = grab_kernelcache_board_for_machine(machine) ?: @"";
-        if (board.length) {
-            [self emit:[NSString stringWithFormat:
-                @"KASLR hw.target hidden; derived board=%@ from firmware metadata",
-                board]];
-        } else {
-            [self emit:@"KASLR hw.target hidden and no board found in firmware metadata"];
-        }
+        [self emit:@"KASLR hw.target hidden; board will be resolved from BuildManifest"];
     }
     NSString *os = [machine.lowercaseString hasPrefix:@"ipad"] ?
         @"iPadOS" : @"iOS";
@@ -487,7 +480,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         machine, build, board.length ? board : @"(unknown)"]];
 
     NSArray<NSDictionary<NSString *, id> *> *candidates =
-        grab_kernelcache_firmware_candidates(os, build, machine, nil);
+        grab_kernelcache_firmware_candidates(os, build, machine);
     if (!candidates.count) {
         [self emit:@"KASLR no firmware candidates found"];
         [self emit:@"KASLR kernelcache download failed"];
@@ -519,13 +512,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                 manifestError ?: @"unknown manifest failure"]];
             continue;
         }
-        NSString *candidateBoard = manifest[@"board"];
-        if (![candidateBoard isKindOfClass:NSString.class] ||
-            !candidateBoard.length) {
-            [self emit:@"KASLR candidate rejected: manifest did not resolve a board"];
-            continue;
-        }
-        resolvedBoard = candidateBoard;
+        resolvedBoard = manifest[@"board"];
         [self emit:[NSString stringWithFormat:
             @"KASLR manifest OK: build=%@ version=%@ board=%@",
             manifest[@"manifestBuild"] ?: @"?",
@@ -533,9 +520,8 @@ static void KSLideLogToContext(void *opaque, const char *message) {
             resolvedBoard]];
 
         [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
-        BOOL downloaded = isOTA ?
-            download_kernelcache_for(resolvedBoard, firmwareURL, true, url.path) :
-            grab_kernelcache_from_url(resolvedBoard, firmwareURL, url.path);
+        BOOL downloaded =
+            download_kernelcache_for(resolvedBoard, firmwareURL, isOTA, url.path);
         NSNumber *size = nil;
         [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
         unsigned long long bytes = size.unsignedLongLongValue;
