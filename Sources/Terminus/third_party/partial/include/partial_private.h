@@ -11,11 +11,10 @@
 #import <stdint.h>
 #import "partial.h"
 
-#ifdef DEBUG
-#define log(fmt, ...) NSLog(@"partial: " fmt, ##__VA_ARGS__)
-#else
-#define log(fmt, ...)
-#endif
+// Facet: route partial diagnostics through libgrabkernel2's log hook so they
+// appear in Terminus.log. GrabLogLine falls back to stdout when no hook is set.
+extern void GrabLogLine(NSString *line);
+#define log(fmt, ...) GrabLogLine([NSString stringWithFormat:@"partial: " fmt, ##__VA_ARGS__])
 
 #define MAIN_ERROR_DOMAIN @"libpartial"
 

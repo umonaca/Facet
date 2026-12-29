@@ -5,6 +5,40 @@
 #import <UIKit/UIKit.h>
 #endif
 
+static NSLock *GrabLogLock(void) {
+    static NSLock *lock = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+
+static void (^gGrabLogBlock)(NSString *line);
+
+void GrabLogLine(NSString *line) {
+    if (!line) return;
+    NSString *trimmed = line;
+    while (trimmed.length && ([trimmed hasSuffix:@"\n"] ||
+                              [trimmed hasSuffix:@"\r"])) {
+        trimmed = [trimmed substringToIndex:trimmed.length - 1];
+    }
+    NSLock *lock = GrabLogLock();
+    [lock lock];
+    void (^block)(NSString *) = gGrabLogBlock;
+    [lock unlock];
+    if (block) {
+        block(trimmed);
+    } else if (trimmed.length) {
+        printf("%s\n", trimmed.UTF8String);
+    }
+}
+
+void GrabSetLogBlock(void (^block)(NSString *line)) {
+    NSLock *lock = GrabLogLock();
+    [lock lock];
+    gGrabLogBlock = [block copy];
+    [lock unlock];
+}
+
 NSString *fetchSysctlString(const char *name) {
     char buffer[256];
     size_t size = sizeof(buffer);

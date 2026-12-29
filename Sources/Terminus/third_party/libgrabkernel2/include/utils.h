@@ -4,6 +4,12 @@
 #include <Foundation/Foundation.h>
 #include <stdio.h>
 
+// Facet: libgrabkernel2/partial log lines go through a settable hook so the
+// kernel console can show download diagnostics (Terminus.log) instead of
+// losing them on stdout.
+void GrabLogLine(NSString *line);
+void GrabSetLogBlock(void (^ _Nullable block)(NSString *line));
+
 #define LIBGRABKERNEL2_USE_LOG_PREFIX 1
 
 #if LIBGRABKERNEL2_USE_LOG_PREFIX
@@ -12,7 +18,7 @@
 #define LOG_PREFIX ""
 #endif
 
-#define LOG(fmt, ...) printf(LOG_PREFIX fmt, ##__VA_ARGS__)
+#define LOG(fmt, ...) GrabLogLine([NSString stringWithFormat:@"libgrabkernel2: " fmt, ##__VA_ARGS__])
 
 #define ERRLOG(fmt, ...) LOG("ERROR: " fmt, ##__VA_ARGS__)
 
