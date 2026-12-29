@@ -39,6 +39,63 @@ void GrabSetLogBlock(void (^block)(NSString *line)) {
     [lock unlock];
 }
 
+NSData *GrabHTTPGetData(NSString *urlString, NSString **errorMessage) {
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!url) {
+        if (errorMessage) *errorMessage = @"invalid URL";
+        return nil;
+    }
+    NSURLSessionConfiguration *config =
+        [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.timeoutIntervalForRequest = 30;
+    config.timeoutIntervalForResource = 90;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    __block NSData *data = nil;
+    __block NSString *failure = nil;
+    NSURLSessionDataTask *task =
+        [session dataTaskWithURL:url
+               completionHandler:^(NSData *taskData, NSURLResponse *response,
+                                   NSError *error) {
+                   if (error) {
+                       failure = error.localizedDescription;
+                   } else if ([response isKindOfClass:NSHTTPURLResponse.class]) {
+                       NSInteger status = ((NSHTTPURLResponse *)response).statusCode;
+                       if (status < 200 || status >= 300) {
+                           failure = [NSString stringWithFormat:@"HTTP %ld", (long)status];
+                       } else {
+                           data = taskData;
+                       }
+                   } else {
+                       data = taskData;
+                   }
+                   dispatch_semaphore_signal(semaphore);
+               }];
+    [task resume];
+    if (dispatch_semaphore_wait(semaphore,
+            dispatch_time(DISPATCH_TIME_NOW, 95 * NSEC_PER_SEC)) != 0) {
+        [task cancel];
+        failure = @"timed out";
+        data = nil;
+    }
+    [session finishTasksAndInvalidate];
+    if (!data && errorMessage) *errorMessage = failure ?: @"empty response";
+    return data;
+}
+
+id GrabHTTPGetJSON(NSString *urlString, NSString **errorMessage) {
+    NSData *data = GrabHTTPGetData(urlString, errorMessage);
+    if (!data) return nil;
+    NSError *error = nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
+    if (!json) {
+        if (errorMessage) *errorMessage = error.localizedDescription ?: @"invalid JSON";
+        return nil;
+    }
+    return json;
+}
+
 NSString *fetchSysctlString(const char *name) {
     char buffer[256];
     size_t size = sizeof(buffer);

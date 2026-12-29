@@ -12,6 +12,8 @@
 
 NSString *getFirmwareURLFor(NSString *osStr, NSString *build, NSString *modelIdentifier, bool *isOTA);
 NSString *getFirmwareURL(bool *isOTA);
+NSArray<NSDictionary<NSString *, id> *> *getFirmwareLinksFor(
+    NSString *osStr, NSString *build, NSString *modelIdentifier);
 
 #endif /* appledb_h */
 

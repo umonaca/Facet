@@ -17,15 +17,10 @@ bool grab_kernelcache_for(NSString *osStr, NSString *build, NSString *modelIdent
 // Download from an explicit IPSW URL using the given OTA/non-OTA layout.
 bool download_kernelcache_for(NSString *boardconfig, NSString *zipURL, bool isOTA, NSString *outPath);
 
-// Grab the kernelcache from an explicit restore IPSW URL, bypassing the
-// online firmware metadata lookup.
-bool grab_kernelcache_from_url(NSString *boardConfig, NSString *firmwareURL, NSString *outPath);
-
 // Dynamic exact-build kernelcache acquisition helpers. No per-device table:
 // everything is resolved from the running machine/build and firmware metadata.
-NSString * _Nullable grab_kernelcache_board_for_machine(NSString *machine);
 NSArray<NSDictionary<NSString *, id> *> *grab_kernelcache_firmware_candidates(
-    NSString *osStr, NSString *build, NSString *machine, NSString * _Nullable manualIPSWURL);
+    NSString *osStr, NSString *build, NSString *machine);
 NSDictionary<NSString *, id> * _Nullable grab_kernelcache_inspect_ipsw(
     NSString *firmwareURL, BOOL isOTA, NSString *machine, NSString *build,
     NSString * _Nullable knownBoard, NSString * _Nullable * _Nullable errorMessage);
